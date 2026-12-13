@@ -1,67 +1,405 @@
-## e-star-compiler-frontend
+# e-star-compiler-frontend
 
-Bringing memory into E: a front-end compiler for an imperative language built from the E language concrete syntax ([http://erights.org/elang/](http://erights.org/elang/)) with support for pointers.  
-The compiler outputs an intermediate representation called *Three Address Code*.
-
-| Tool      | Version  |
-|-----------|----------|
-| BNFC      | 2.9.5    |
-| Alex      | 3.5.1.0  |
-| Happy     | 2.0.2    |
-| GHC       | 9.8.2    |
-| cabal     | 3.14.1.1 |
-
-To compile the sources, run the `make` command.  
-To run a demo, use the `make demo` command.  
-The `tests` folder contains 14 example programs that can be executed by running `cabal repl main` and calling the function `testFile` followed by the file path.
+> *Bringing memory into E*: a front-end compiler for an imperative language with **pointers**, whose concrete syntax is inspired by the [E language](http://erights.org/elang/). The compiler is written in **Haskell** and outputs an intermediate representation called **Three Address Code (TAC)**.
 
 ---
 
-## Relevant design choices
+## Table of contents
 
-* The syntax is E-like but distinguishes between statements and expressions.
-* The language is *almost* eager (except for boolean expressions, which are evaluated lazily).
-* Scoping is *full* within a block (i.e., visibility is allowed above the definition point) only for functions and compile-time constants, not for variables.  
-  Since the evaluation strategy is eager, mutual definitions of variables or constants are not allowed (though they are allowed for functions).
-* Expressions and actual parameters are evaluated from left to right.
-* Assignments evaluate the left-hand expressions first.
-* A program written in this language consists of a sequence of blocks (instruction sequences) with no explicit entry point (`main()`).
-* Variables and constants share the same namespace, while functions and procedures have their own separate namespace.
-
----
-
-## Supported functionalities
-
-* Declaration of variables and compile-time constants
-* Declaration and invocation of functions and procedures
-* Variable assignments, including syntactic sugar like `+=`, `-=`, etc.
-* Increment and decrement operators: `x++`, `++x`, `y--`, `--y`
-* Statically sized arrays of any type and dimension
-* Array assignments
-* Pointers (using `@`)
-* Standard mathematical and boolean expressions
-* Conditional structures and loops (`if`, `if-else`, determinate and indeterminate loops), with support for `break` and `continue` directives
-* Parameter passing modes: by value, by reference, by result, and by value-result
+1. [Overview](#overview)
+2. [Requirements and tools](#requirements-and-tools)
+3. [Building and running](#building-and-running)
+4. [The language](#the-language)
+5. [Compiler architecture](#compiler-architecture)
+6. [Repository structure](#repository-structure)
+7. [Static analysis: errors and warnings](#static-analysis-errors-and-warnings)
+8. [Three Address Code](#three-address-code)
+9. [Tests](#tests)
+10. [Development tools](#development-tools)
+11. [License](#license)
 
 ---
 
-The following table lists the supported operators and their usual semantics.
+## Overview
 
+The project implements the *front-end* stages of a compiler, from source code down to intermediate code:
 
-| Operator  | Precedence  | Associativity  |
-| :----:    |    :----:   |          :----: |
-| \|\|      | 1           | left            |
-| &&        | 2           | left            |
-|!          | 3           |                 |
-|==, !=, <, <=, >, >=| 4  |                 |
-|+, - (binary)| 5        | left            |
-|*, /, %    | 6           | left            |
-|**         | 7           | right           |
-|- (unary) | 8           |                 |
-|++, -- (pre e post)| 9   |                 |
-|& (reference), $ (dereference)       | 10          |                 |
+```
+source ──► Lexer/Parser ──► AST ──► Constant Solver ──► Type Checker ──► Error Collector ──► TAC generator
+            (Alex/Happy)                                (+ Totality)
+```
 
+Main features:
 
+- grammar defined with **BNFC** (`grammar.cf`), from which the lexer (Alex) and parser (Happy) are generated;
+- a parametric, **annotated AST** (`Instruction a`, `Expr a`, …): each stage enriches the node annotations without changing the tree structure;
+- **compile-time constant resolution**, with bounded-depth substitution;
+- **type checking** with automatic type promotion (coercion), scope handling, parameter-passing mode checks and function *totality* verification;
+- ordered collection of **errors and warnings** with source position (line, column);
+- **TAC generation** with short-circuit booleans, array and pointer access, function/procedure calls and exceptions.
 
+---
 
+## Requirements and tools
+
+Versions the project was developed with:
+
+| Tool  | Version  |
+| ----- | -------- |
+| BNFC  | 2.9.5    |
+| Alex  | 3.5.1.0  |
+| Happy | 2.0.2    |
+| GHC   | 9.8.2    |
+| cabal | 3.14.1.1 |
+
+Haskell dependencies (declared in `bleh.cabal`): `array`, `base >= 4.19.1.0`, `containers`, `extra >= 1.8`, `lattices == 2.2.1`, `pretty-simple == 4.1.3.0`, `transformers`.
+
+> Alex and Happy are declared as `build-tool-depends`, so `cabal` automatically uses them to generate `Parser/Lex.hs` and `Parser/Par.hs` from `Parser/Lex.x` and `Parser/Par.y`. **BNFC is only needed if you modify `grammar.cf`** and want to regenerate the parser.
+
+---
+
+## Building and running
+
+The `Makefile` is a thin wrapper around `cabal`:
+
+| Command      | Effect                                                                             |
+| ------------ | ---------------------------------------------------------------------------------- |
+| `make`       | builds the `main` executable (`cabal build main`)                                  |
+| `make demo`  | runs `main`, which compiles `tests/demo.txt` and prints its TAC (`cabal run main`) |
+| `make test`  | builds and runs the `test` executable (`cabal run test`)                           |
+| `make itest` | opens a REPL on `main` with formatted output via `pretty-simple`                   |
+| `make clean` | removes `build/` and the generated parser files (`Parser.cf`, `Par.hs`, `Lex.hs`)  |
+
+Always run commands from the **repository root**: `main` reads `tests/demo.txt` through a relative path.
+
+### Compiling an arbitrary file
+
+The `test` executable takes the path of a source file as an argument:
+
+```bash
+cabal run test -- tests/test8_funzioni.txt
+```
+
+The output shows the source program followed by the generated TAC (or the list of errors found).
+
+Alternatively, from the REPL:
+
+```bash
+cabal repl main
+ghci> testFile "tests/test8_funzioni.txt"
+```
+
+---
+
+## The language
+
+The syntax is *E-like*, but it distinguishes between **statements** and **expressions**.
+
+### Design choices
+
+- The language is *almost* eager: all expressions are evaluated eagerly, **except boolean ones** (`&&`, `||`), which are evaluated lazily (short-circuit).
+- *Full* visibility within a block (i.e. usable before the point of definition) applies **only to functions and compile-time constants**, not to variables. Since evaluation is eager, mutually recursive definitions of variables or constants are not allowed (they are for functions).
+- Expressions and actual parameters are evaluated **left to right**; in assignments the left-hand side is evaluated first.
+- A program is a **sequence of instructions** (a `Block1`): there is no explicit entry point (`main()`).
+- Variables and constants share the same namespace; functions and procedures have a separate one.
+- Declarations and statements are separated by `;`. Comments start with `#` (single line) or are enclosed between `#<` and `>#`.
+
+### Supported constructs
+
+| Category                 | Syntax / notes                                                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| Constants                | `def PI := 3;` — evaluated at compile time                                                                                |
+| Variables                | `var x :int := 5;`                                                                                                        |
+| Functions and procedures | `def f(ref a :int, b :float) :float { ... };` (return type `void` for procedures)                                         |
+| Assignment               | `:=` and the compound forms `+=`, `-=`, `*=`, `/=`, `^=`, `&=`, `\|=`                                                     |
+| Increment/decrement      | `x++`, `++x`, `x--`, `--x`                                                                                                |
+| Basic types              | `bool`, `char`, `int`, `float`, `string`, `void`                                                                          |
+| Arrays                   | statically sized, any type and dimension: `[3] int`, `[2] [3] int`; `checked [n] T` variant with runtime bounds checking  |
+| Pointers                 | `@int`, `@@int`; reference `&x` and dereference `$p`                                                                      |
+| Selection                | `if (...) {...}`, `if (...) {...} else {...}`                                                                             |
+| Iteration                | `while`, `do ... while`, `for i in from, to, step { ... }` — with `break` and `continue`                                  |
+| Conditional expression   | `(cond) ? a : b`                                                                                                          |
+| Exceptions               | `try { ... } catch { ... }` and `throw "message"` (`throw` is only allowed inside a `try` block)                          |
+| Literals                 | integers, floats (e.g. `4.123e2`), characters (`'c'`), strings (`"hello"`), booleans (`True`/`False`), arrays (`[1,2,3]`) |
+
+### Parameter-passing modes
+
+Each parameter can declare a mode (if omitted, it is passed by value):
+
+| Mode     | Meaning         |
+| -------- | --------------- |
+| `val`    | by value        |
+| `ref`    | by reference    |
+| `res`    | by result       |
+| `valres` | by value-result |
+
+### Operators
+
+|              Operator              | Precedence | Associativity |
+| :--------------------------------: | :--------: | :-----------: |
+|               `\|\|`               |     1      |     left      |
+|                `&&`                |     2      |     left      |
+|                `!`                 |     3      |               |
+|  `==`, `!=`, `<`, `<=`, `>`, `>=`  |     4      |               |
+|         `+`, `-` (binary)          |     5      |     left      |
+|           `*`, `/`, `%`            |     6      |     left      |
+|            `**` (power)            |     7      |     right     |
+|            `-` (unary)             |     8      |               |
+|     `++`, `--` (pre and post)      |     9      |               |
+| `&` (reference), `$` (dereference) |     10     |               |
+
+### Type system
+
+- **Numeric promotion** (coercion automatically inserted in the AST): `bool` and `char` → `int` → `float`. An `int` is therefore compatible with a `float`, a `char` with an `int`, and so on.
+- **Arrays** have a length known at compile time; their dimensions must be constant expressions.
+- A function's type is `[(mode, type)] -> return type`; functions **cannot return arrays or strings**.
+- Composite literals (arrays and strings) are only allowed in initializations.
+
+### Built-in functions (intrinsics)
+
+Declared in `TypeChecker/Intrinsics.hs` and available in every program:
+
+```
+writeInt(x :int)      writeFloat(x :float)    writeChar(x :char)    writeString(x :string)
+readInt() :int        readFloat() :float      readChar() :char      readString() :string
+```
+
+### Example
+
+```
+var w :int := 2;
+var x :int := 1024;
+var y :@int := &x;      # pointer to x
+var z :@@int := &y;     # pointer to pointer
+
+for i in ++w, 2, (20*w) {
+    --x;
+    x /= 2;
+};
+
+var c1 :checked [2] checked [3] int := [[1,2,3],[4,5,6]];
+var c3 :checked [3] int := [9,8,5];
+c1[1] := c3;
+
+def f4(val x :@@int) :int {
+    var y :int := $$x;
+    $$x := y;
+    return y;
+};
+```
+
+---
+
+## Compiler architecture
+
+The full pipeline is orchestrated by the function `f` in `Main.hs` / `Test.hs`:
+
+```haskell
+case pBlock1 (myLexer src) of          -- 1. lexing + parsing
+  Right pt -> do
+    let t  = buildTree pt              -- 2. AST construction
+        t1 = solveConstants 3 t        -- 3. constant resolution
+        t2 = staticAnalizer t1         -- 4. static analysis (types, totality)
+    case collectErrors True t2 of      -- 5. error/warning collection
+      Left msgs -> prp msgs            --    errors: print them and stop
+      Right t3  -> printOutput (tacProgram t3)   -- 6. TAC generation
+```
+
+### 1. Parsing (`Parser/`)
+
+The LBNF grammar in `grammar.cf` is converted by **BNFC** into `Lex.x` (Alex), `Par.y` (Happy), `Abs.hs` and `Print.hs`. `ASTBuilder.hs` then translates the parse tree into a more convenient **AST** (`AST.hs`), removing the grammar's precedence levels and annotating nodes with their position. Some stylistic warnings (e.g. constants whose name is not all uppercase) are already emitted at this stage.
+
+### 2. Annotated AST (`AST.hs`)
+
+The types `Instruction a`, `Expr a`, `Parameter a` and `DeclType a` are parametric in the **annotation** `a` and derive `Functor`/`Foldable`/`Traversable`. Each stage uses its own annotation, which includes the previous one:
+
+| Stage           | Annotation                                                           |
+| --------------- | -------------------------------------------------------------------- |
+| Parser          | `ParserOutput` (warnings)                                            |
+| Constant Solver | `ConstantSolverOutput` (errors, warnings, substituted constant)      |
+| Type Checker    | `TypeCheckerOutput` (errors, warnings, type, lvalue/rvalue, binding) |
+| Error Collector | `ErrorCollectorOutput` (type, lvalue/rvalue, modality, declaration)  |
+
+The module also defines the classes `EndoFunctor`, `Annotated`, `StatusCollector` and `PrettyPrinter` (the latter in `Utils.hs`), used to traverse the tree, read/update annotations and accumulate errors and warnings through the `|<` operator.
+
+### 3. Constant Solver (`ConstantSolver/Solver.hs`)
+
+Keeps a constant table for each block (with full visibility inside the block) and **replaces every use of a constant with its expression**, up to a maximum depth (here `3`). When the limit is exceeded the `MaxRecursion` error is reported; a constant redefined in the same block raises the `ConstantAlreadyDefined` warning.
+
+### 4. Type Checker (`TypeChecker/`)
+
+Run by `staticAnalizer` in three passes (`Step1 → Step2 → Step3`):
+
+| Module               | Role                                                                                                                                                                                                                                                                                     |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ConstExprSolver.hs` | *constant folding* of expressions over literals (arithmetic, relational, boolean) and typing of literals; reports e.g. `DivisionBy0` and `LiteralOutOfRange`                                                                                                                             |
+| `Checker.hs`         | type checking with a **stack of symbol tables** (variables and functions kept separate), coercion insertion, checks on declarations, assignments, calls (argument count and types), `break`/`continue` inside loops, `throw` inside `try`, and returns consistent with the function type |
+| `Totality.hs`        | checks that every non-`void` function **returns on all paths** (`NonTotalFunction`), flags **unreachable code** and appends an implicit `return` to procedures                                                                                                                           |
+| `TypeUtils.hs`       | support types (`Step`), operator/assignment compatibility predicates, type utilities                                                                                                                                                                                                     |
+| `Intrinsics.hs`      | declarations of the built-in functions                                                                                                                                                                                                                                                   |
+
+Compatibility between numeric types is modelled as a **lattice** (`lattices` library): the join of two types gives the common type to promote them to, or `ErrorType`.
+
+### 5. Error Collector (`ErrorCollector/`)
+
+- `Collector.hs` walks the annotated AST and collects errors and warnings (with line and column). If there is at least one error, compilation stops and the list is printed.
+- `ConvertForTAC.hs` prepares the tree for code generation: it marks array accesses as *lvalue* or *rvalue* depending on context and reduces annotations to those the backend needs.
+
+### 6. TAC generation (`TAC/`)
+
+| Module              | Role                                                                                                                                                   |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `TAC.hs`            | definition of addresses, literals, labels and TAC instructions, with a pretty-printer                                                                  |
+| `TACutils.hs`       | state monad for generation (temporary and label counters, pending labels, label stack for `break`/`continue`, static string table) and output printing |
+| `TACInstruction.hs` | code generation for statements (declarations, `if`, loops, `for`, `return`, assignments, `try/catch`, `throw`, functions)                              |
+| `TACexpr.hs`        | code generation for expressions (arithmetic, short-circuit booleans, arrays, pointers, calls)                                                          |
+
+---
+
+## Repository structure
+
+```
+.
+├── grammar.cf               # LBNF grammar (BNFC input)
+├── AST.hs                   # annotated AST, types, errors, warnings, operators
+├── Utils.hs                 # generic classes and utilities (EndoFunctor, PrettyPrinter, ...)
+├── Main.hs                  # `main` executable: compiles tests/demo.txt
+├── Test.hs                  # `test` executable: compiles the file given as argument
+├── bleh.cabal               # cabal package description
+├── Makefile                 # build shortcuts
+├── Parser/
+│   ├── Lex.x, Par.y         # lexer and parser (BNFC-generated)
+│   ├── Abs.hs, Print.hs     # abstract syntax and printer (BNFC-generated)
+│   ├── ASTBuilder.hs        # parse tree → AST
+│   └── Doc.txt, Par.info    # generated documentation / info
+├── ConstantSolver/
+│   └── Solver.hs            # constant resolution
+├── TypeChecker/
+│   ├── Main.hs              # `staticAnalizer`
+│   ├── ConstExprSolver.hs   # constant folding
+│   ├── Checker.hs           # type checking and scopes
+│   ├── Totality.hs          # totality checking
+│   ├── TypeUtils.hs         # type utilities
+│   └── Intrinsics.hs        # built-in functions
+├── ErrorCollector/
+│   ├── Main.hs              # `collectErrors`
+│   ├── Collector.hs         # error and warning collection
+│   └── ConvertForTAC.hs     # tree preparation for the backend
+├── TAC/
+│   ├── TAC.hs               # TAC definition
+│   ├── TACutils.hs          # generation state and printing
+│   ├── TACInstruction.hs    # statement codegen
+│   └── TACexpr.hs           # expression codegen
+├── tests/                   # example programs (see below)
+├── fourmolu.yaml, .hlint.yaml, .stan.toml   # formatter and linter configuration
+└── LICENSE
+```
+
+The files `Parser/Lex.hs`, `Parser/Par.hs` and `Parser/Parser.cf` are generated and **ignored by git** (`.gitignore`).
+
+---
+
+## Static analysis: errors and warnings
+
+### Errors (they prevent TAC generation)
+
+| Error                                               | Meaning                                               |
+| --------------------------------------------------- | ----------------------------------------------------- |
+| `MaxRecursion`                                      | maximum constant-substitution depth exceeded          |
+| `TypeMismatch`                                      | found type is incompatible with the expected one      |
+| `UnsolvableType`                                    | the type of a declaration cannot be determined        |
+| `UnknownSymbol`                                     | undeclared symbol (variable, constant or function)    |
+| `ArgCount`                                          | wrong number of arguments in a call                   |
+| `EmptyArray`                                        | empty array literal                                   |
+| `VariableAlreadyDefined` / `FunctionAlreadyDefined` | redefinition in the same scope                        |
+| `JumpOutsideLoop`                                   | `break`/`continue` outside a loop                     |
+| `NonConstExpr`                                      | non-constant expression where a constant is required  |
+| `NonTotalFunction`                                  | non-`void` function that does not return on all paths |
+| `DisallowedLiteral`                                 | composite literal in a disallowed context             |
+| `DisallowedType`                                    | disallowed type (e.g. returning arrays or strings)    |
+| `ThrowOutsideTry`                                   | `throw` outside a `try` block                         |
+
+### Warnings
+
+| Warning                  | Meaning                                                                     |
+| ------------------------ | --------------------------------------------------------------------------- |
+| `LowercaseConstant`      | constant declared with a name that is not entirely uppercase                |
+| `UpperCaseSymbol`        | variable whose name starts with an uppercase letter                         |
+| `ConstantAlreadyDefined` | constant redefined in the same block                                        |
+| `LiteralOutOfRange`      | literal outside the range of its type                                       |
+| `DivisionBy0`            | division by zero detected at compile time                                   |
+| `UnreachableCode`        | code after a `return` (or after an `if`/`try` that returns in every branch) |
+
+Messages are printed in the form `error: at (line,column) <error>`.
+
+---
+
+## Three Address Code
+
+The generated TAC is printed in two sections: `### STATIC DATA ###` (static strings with their label) and `### PROGRAM ###` (the instructions, each with its optional label). The supported instructions are:
+
+| Instruction                | Form                                                            |
+| -------------------------- | --------------------------------------------------------------- |
+| Binary operation           | `l =T r1 op r2`                                                 |
+| Pointer arithmetic         | `l =T r1 AddrPlusInt r2`                                        |
+| Unary operation / coercion | `l =T op r`, `l =(T) r`                                         |
+| Copy                       | `l =T r`                                                        |
+| Indexed store/load         | `a[i] =T x`, `x =T a[i]`                                        |
+| Indirect store/load        | `$x =T y`, `x =T $y`                                            |
+| Reference                  | `x =T &y`                                                       |
+| Call parameter             | `param_T x`                                                     |
+| Call                       | `t =T f /n` (function), `pcall f /n` (procedure)                |
+| Return                     | `return x`, `return void`                                       |
+| Jumps                      | `goto L`, `if True/False x jump to L`, `if x relop y jump to L` |
+| Exception                  | `throw exception <message>`                                     |
+
+Program variables are printed as `name@line`, temporaries as `t0`, `t1`, … Accesses to `checked` arrays generate a call to `arrayOutOfBoundAcc_procedure` on out-of-bounds access.
+
+---
+
+## Tests
+
+The `tests/` folder contains 14 example programs covering the main features:
+
+| File                        | Topic                               |
+| --------------------------- | ----------------------------------- |
+| `demo.txt`                  | overall example used by `make demo` |
+| `test1_incr_decr.txt`       | increment and decrement             |
+| `test2_if.txt`              | selection                           |
+| `test3_booleani.txt`        | boolean expressions                 |
+| `test4_pointers.txt`        | pointers                            |
+| `test5_array.txt`           | arrays                              |
+| `test6_ref_deref.txt`       | reference and dereference           |
+| `test7_blocchi.txt`         | blocks and scopes                   |
+| `test8_funzioni.txt`        | functions and procedures            |
+| `test9_iterazione.txt`      | loops                               |
+| `test10_break-continue.txt` | `break` and `continue`              |
+| `test11_compat_tipi.txt`    | type compatibility and promotion    |
+| `test12_funzRic.txt`        | recursive functions                 |
+| `test13_constants.txt`      | compile-time constants              |
+
+Running a single test:
+
+```bash
+cabal run test -- tests/test12_funzRic.txt
+```
+
+---
+
+## Development tools
+
+- **fourmolu** (`fourmolu.yaml`) for Haskell code formatting;
+- **HLint** (`.hlint.yaml`) and **Stan** (`.stan.toml`) for static code analysis;
+- `.vscode/` holds the editor configuration (build tasks);
+- `ConstantSolver/Solver.old.hs` is an earlier version of the solver, not part of the build.
+
+### Regenerating the parser
+
+If you modify `grammar.cf`, the parser must be regenerated with BNFC. The `Makefile` guards this operation by requiring the `RUN_BNFC` variable to be set explicitly:
+
+```bash
+make RUN_BNFC=1 Parser/Par.y
+```
+
+Note: `bnfc` overwrites the files in `Parser/`; `ASTBuilder.hs` must be updated by hand after grammar changes.
 
