@@ -31,12 +31,12 @@ source ──► Lexer/Parser ──► AST ──► Constant Solver ──► 
 
 Main features:
 
-- grammar defined with **BNFC** (`grammar.cf`), from which the lexer (Alex) and parser (Happy) are generated;
+- grammar defined with **BNFC** (`grammar.cf`, `--functor` option), from which the lexer (Alex) and parser (Happy) are generated;
 - a parametric, **annotated AST** (`Instruction a`, `Expr a`, …): each stage enriches the node annotations without changing the tree structure;
 - **compile-time constant resolution**, with bounded-depth substitution;
 - **type checking** with automatic type promotion (coercion), scope handling, parameter-passing mode checks and function *totality* verification;
 - ordered collection of **errors and warnings** with source position (line, column);
-- **TAC generation** with short-circuit booleans, array and pointer access, function/procedure calls and exceptions.
+- **TAC generation** with short-circuit booleans, fall-through optimization for loops, nested function support, array and pointer access, function/procedure calls and exceptions.
 
 ---
 
@@ -95,29 +95,30 @@ ghci> testFile "tests/test8_funzioni.txt"
 
 The syntax is *E-like*, but it distinguishes between **statements** and **expressions**.
 
-### Design choices
+### Design choices and known constraints
 
-- The language is *almost* eager: all expressions are evaluated eagerly, **except boolean ones** (`&&`, `||`), which are evaluated lazily (short-circuit).
-- *Full* visibility within a block (i.e. usable before the point of definition) applies **only to functions and compile-time constants**, not to variables. Since evaluation is eager, mutually recursive definitions of variables or constants are not allowed (they are for functions).
-- Expressions and actual parameters are evaluated **left to right**; in assignments the left-hand side is evaluated first.
+- The language is *almost* eager: all expressions are evaluated eagerly, **except boolean ones** (`&&`, `||`), which are evaluated lazily (short-circuit) everywhere (guards, parameter passing, assignments).
+- *Full* visibility within a block (i.e. usable before the point of definition) applies to **functions and procedures** (supporting recursion and mutual recursion without forward declarations/prototypes). **Variables** are visible only from their point of declaration onward; **compile-time constants** can reference other constants declared later in the same block, though mutually recursive definitions are disallowed.
+- Expressions and actual parameters are evaluated **left to right**; in assignments the left-hand side (l-value) is evaluated before the right-hand side (r-value).
 - A program is a **sequence of instructions** (a `Block1`): there is no explicit entry point (`main()`).
 - Variables and constants share the same namespace; functions and procedures have a separate one.
-- Declarations and statements are separated by `;`. Comments start with `#` (single line) or are enclosed between `#<` and `>#`.
+- Declarations and statements are separated by `;` (newline-based statement separation was intentionally omitted to avoid lexer/parser conflicts). Comments start with `#` (single line) or are enclosed between `#<` and `>#` (multiline, non-nestable).
+- All declarations require simultaneous initialization. Functions **cannot return arrays or strings**, and composite literals (arrays and strings) are only allowed in initializations.
 
 ### Supported constructs
 
 | Category                 | Syntax / notes                                                                                                            |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| Constants                | `def PI := 3;` — evaluated at compile time                                                                                |
+| Constants                | `def PI := 3;` — evaluated at compile time (should be uppercase; otherwise a warning is emitted)                          |
 | Variables                | `var x :int := 5;`                                                                                                        |
-| Functions and procedures | `def f(ref a :int, b :float) :float { ... };` (return type `void` for procedures)                                         |
+| Functions and procedures | `def f(ref a :int, b :float) :float { ... };` (return type `void` for procedures; explicit `return void;` is optional)    |
 | Assignment               | `:=` and the compound forms `+=`, `-=`, `*=`, `/=`, `^=`, `&=`, `\|=`                                                     |
 | Increment/decrement      | `x++`, `++x`, `x--`, `--x`                                                                                                |
 | Basic types              | `bool`, `char`, `int`, `float`, `string`, `void`                                                                          |
-| Arrays                   | statically sized, any type and dimension: `[3] int`, `[2] [3] int`; `checked [n] T` variant with runtime bounds checking  |
-| Pointers                 | `@int`, `@@int`; reference `&x` and dereference `$p`                                                                      |
+| Arrays                   | statically sized or inferred at compile time: `[3] int`, `[2] [3] int`; `checked [n] T` variant for runtime bounds checks |
+| Pointers                 | `@int`, `@@int` (concrete syntax); reference `&x` and dereference `$p`                                                    |
 | Selection                | `if (...) {...}`, `if (...) {...} else {...}`                                                                             |
-| Iteration                | `while`, `do ... while`, `for i in from, to, step { ... }` — with `break` and `continue`                                  |
+| Iteration                | `while`, `do ... while`, `for i in from, to, step { ... }` — `break` and `continue` allowed inside indeterminate loops    |
 | Conditional expression   | `(cond) ? a : b`                                                                                                          |
 | Exceptions               | `try { ... } catch { ... }` and `throw "message"` (`throw` is only allowed inside a `try` block)                          |
 | Literals                 | integers, floats (e.g. `4.123e2`), characters (`'c'`), strings (`"hello"`), booleans (`True`/`False`), arrays (`[1,2,3]`) |
@@ -133,27 +134,30 @@ Each parameter can declare a mode (if omitted, it is passed by value):
 | `res`    | by result       |
 | `valres` | by value-result |
 
+Array passing is supported by `val`, `res`, and `valres`.
+
 ### Operators
 
 |              Operator              | Precedence | Associativity |
 | :--------------------------------: | :--------: | :-----------: |
 |               `\|\|`               |     1      |     left      |
 |                `&&`                |     2      |     left      |
-|                `!`                 |     3      |               |
-|  `==`, `!=`, `<`, `<=`, `>`, `>=`  |     4      |               |
+|                `!`                 |     3      |   non-assoc   |
+|  `==`, `!=`, `<`, `<=`, `>`, `>=`  |     4      |   non-assoc   |
 |         `+`, `-` (binary)          |     5      |     left      |
 |           `*`, `/`, `%`            |     6      |     left      |
 |            `**` (power)            |     7      |     right     |
-|            `-` (unary)             |     8      |               |
-|     `++`, `--` (pre and post)      |     9      |               |
-| `&` (reference), `$` (dereference) |     10     |               |
+|            `-` (unary)             |     8      |   non-assoc   |
+|     `++`, `--` (pre and post)      |     9      |   non-assoc   |
+| `&` (reference), `$` (dereference) |     10     |   non-assoc   |
 
 ### Type system
 
-- **Numeric promotion** (coercion automatically inserted in the AST): `bool` and `char` → `int` → `float`. An `int` is therefore compatible with a `float`, a `char` with an `int`, and so on.
-- **Arrays** have a length known at compile time; their dimensions must be constant expressions.
+- **Numeric promotion** (upward implicit coercion automatically inserted in the AST): `bool` → `char` → `int` → `float`. An `int` is therefore compatible with a `float`, a `char` with an `int`, and so on.
+- **Strings**: only equality (`==`) and inequality (`!=`) comparisons are supported on `string`.
+- **Arrays**: dimensions must be constant expressions compatible with `int` (or omitted and inferred during static analysis). For multidimensional arrays, `checked` must be specified on each dimension you want bounds-checked at runtime (e.g. `checked [2] checked [3] int`). Two arrays with the same shape but different `checked` annotations are **not** compatible. Assignments (normal and compound) are allowed between array identifiers, array accesses yielding an array, and dereferences of pointers to arrays.
 - A function's type is `[(mode, type)] -> return type`; functions **cannot return arrays or strings**.
-- Composite literals (arrays and strings) are only allowed in initializations.
+- **Pointer syntax note**: the concrete grammar uses `@` for pointer types (`@int`), `&` for reference, and `$` for dereference.
 
 ### Built-in functions (intrinsics)
 
@@ -207,7 +211,9 @@ case pBlock1 (myLexer src) of          -- 1. lexing + parsing
 
 ### 1. Parsing (`Parser/`)
 
-The LBNF grammar in `grammar.cf` is converted by **BNFC** into `Lex.x` (Alex), `Par.y` (Happy), `Abs.hs` and `Print.hs`. `ASTBuilder.hs` then translates the parse tree into a more convenient **AST** (`AST.hs`), removing the grammar's precedence levels and annotating nodes with their position. Some stylistic warnings (e.g. constants whose name is not all uppercase) are already emitted at this stage.
+The LBNF grammar in `grammar.cf` is converted by **BNFC** (`--functor`) into `Lex.x` (Alex), `Par.y` (Happy), `Abs.hs` and `Print.hs`. Minor manual adjustments were made to the generated Alex/Happy files to recognize character-code integers and preserve declaration positions for function parameters. The grammar has 3 shift/reduce conflicts (states 74, 75, and 193), all resolved correctly in favor of *shift* (e.g. recognizing `[` for array access).
+
+`ASTBuilder.hs` then translates the parse tree into a simplified **AST** (`AST.hs`), removing precedence levels and annotating nodes with their source position. Some stylistic warnings (e.g. constants whose name is not all uppercase) are already emitted at this stage.
 
 ### 2. Annotated AST (`AST.hs`)
 
@@ -224,7 +230,7 @@ The module also defines the classes `EndoFunctor`, `Annotated`, `StatusCollector
 
 ### 3. Constant Solver (`ConstantSolver/Solver.hs`)
 
-Keeps a constant table for each block (with full visibility inside the block) and **replaces every use of a constant with its expression**, up to a maximum depth (here `3`). When the limit is exceeded the `MaxRecursion` error is reported; a constant redefined in the same block raises the `ConstantAlreadyDefined` warning.
+Keeps a constant table for each block (allowing forward references to constants within the block) and **replaces every use of a constant with its expression**, up to a maximum depth (here `3`). When the limit is exceeded the `MaxRecursion` error is reported; a constant redefined in the same block raises the `ConstantAlreadyDefined` warning.
 
 ### 4. Type Checker (`TypeChecker/`)
 
@@ -247,12 +253,14 @@ Compatibility between numeric types is modelled as a **lattice** (`lattices` lib
 
 ### 6. TAC generation (`TAC/`)
 
-| Module              | Role                                                                                                                                                   |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `TAC.hs`            | definition of addresses, literals, labels and TAC instructions, with a pretty-printer                                                                  |
-| `TACutils.hs`       | state monad for generation (temporary and label counters, pending labels, label stack for `break`/`continue`, static string table) and output printing |
-| `TACInstruction.hs` | code generation for statements (declarations, `if`, loops, `for`, `return`, assignments, `try/catch`, `throw`, functions)                              |
-| `TACexpr.hs`        | code generation for expressions (arithmetic, short-circuit booleans, arrays, pointers, calls)                                                          |
+| Module              | Role                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TAC.hs`            | definition of addresses, literals, labels and TAC instructions, with a pretty-printer                                                               |
+| `TACutils.hs`       | `StateT` state monad for generation (temporary/label/string counters, pending labels for fall-through, `break`/`continue` stack, static string map) |
+| `TACInstruction.hs` | code generation for statements (declarations, `if`, loops, `for`, `return`, assignments, `try/catch`, `throw`, functions)                           |
+| `TACexpr.hs`        | code generation for expressions (arithmetic, short-circuit booleans, arrays, pointers, calls)                                                       |
+
+**Nested functions** are handled by pushing the enclosing function's generation state onto a stack, resetting to an empty state for the inner body, and merging the two states upon exit. **Strings** are deduplicated and stored in static memory as `\0`-terminated character sequences; string equality calls the runtime helper `Fun_stringEq@(0,0)` emitted at the top of the TAC output.
 
 ---
 
@@ -268,7 +276,7 @@ Compatibility between numeric types is modelled as a **lattice** (`lattices` lib
 ├── bleh.cabal               # cabal package description
 ├── Makefile                 # build shortcuts
 ├── Parser/
-│   ├── Lex.x, Par.y         # lexer and parser (BNFC-generated)
+│   ├── Lex.x, Par.y         # lexer and parser (BNFC-generated, with minor tweaks)
 │   ├── Abs.hs, Print.hs     # abstract syntax and printer (BNFC-generated)
 │   ├── ASTBuilder.hs        # parse tree → AST
 │   └── Doc.txt, Par.info    # generated documentation / info
@@ -336,7 +344,7 @@ Messages are printed in the form `error: at (line,column) <error>`.
 
 ## Three Address Code
 
-The generated TAC is printed in two sections: `### STATIC DATA ###` (static strings with their label) and `### PROGRAM ###` (the instructions, each with its optional label). The supported instructions are:
+The generated TAC is printed in two sections: `### STATIC DATA ###` (deduplicated `\0`-terminated strings with their label) and `### PROGRAM ###` (the instructions, each with its optional label). The supported instructions are:
 
 | Instruction                | Form                                                            |
 | -------------------------- | --------------------------------------------------------------- |
@@ -353,7 +361,7 @@ The generated TAC is printed in two sections: `### STATIC DATA ###` (static stri
 | Jumps                      | `goto L`, `if True/False x jump to L`, `if x relop y jump to L` |
 | Exception                  | `throw exception <message>`                                     |
 
-Program variables are printed as `name@line`, temporaries as `t0`, `t1`, … Accesses to `checked` arrays generate a call to `arrayOutOfBoundAcc_procedure` on out-of-bounds access.
+Program variables are printed as `name@line`, temporaries as `t0`, `t1`, … Accesses to `checked` arrays generate a call to `arrayOutOfBoundAcc_procedure` on out-of-bounds access. String equality invokes the predefined `Fun_stringEq@(0,0)` function.
 
 ---
 
@@ -401,5 +409,4 @@ If you modify `grammar.cf`, the parser must be regenerated with BNFC. The `Makef
 make RUN_BNFC=1 Parser/Par.y
 ```
 
-Note: `bnfc` overwrites the files in `Parser/`; `ASTBuilder.hs` must be updated by hand after grammar changes.
-
+Note: `bnfc` overwrites the files in `Parser/`; `ASTBuilder.hs` (and any manual adjustments in `Lex.x`/`Par.y`) must be updated by hand after grammar changes.
